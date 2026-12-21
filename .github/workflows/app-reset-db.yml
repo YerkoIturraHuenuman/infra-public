@@ -1,0 +1,77 @@
+# Workflow reutilizable: lo llaman los repos de las apps con base de datos
+# (ver plantillas/reiniciar-datos.yml.example).
+# Borra los datos de la base del servicio de este repo y vuelve a cargar los
+# datos originales. Entra al contenedor ya desplegado con ECS Exec y corre
+# "npm run db:reset", un script que debe existir en el repo de la app.
+# El servicio se busca por el nombre del repo (/infra/repos/<repo>), que lo
+# entrega GitHub: un repo solo puede reiniciar su propio servicio.
+# AWS solo entrega el rol app-publisher a este archivo y a app-deploy.yml, en
+# main de infra-public (aws/services/iam/apps.tf): si lo renombras, cambia tambien alli.
+name: app-reset-db
+
+on:
+  workflow_call:
+    inputs:
+      contenedor:
+        description: Nombre del contenedor de la app dentro de la tarea de ECS
+        type: string
+        required: true
+
+env:
+  AWS_REGION: us-east-2
+  CLUSTER: main
+  ROL_ARN: arn:aws:iam::818651033760:role/app-publisher
+
+jobs:
+  reiniciar:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.ROL_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Instalar el plugin de Session Manager si falta
+        run: |
+          if ! command -v session-manager-plugin > /dev/null; then
+            curl -fsSL "https://s3.amazonaws.com/session-manager-downloads/plugin/latest/ubuntu_64bit/session-manager-plugin.deb" -o /tmp/smp.deb
+            sudo dpkg -i /tmp/smp.deb
+          fi
+
+      # GITHUB_REPOSITORY lo pone GitHub: el repo de la app no puede cambiarlo.
+      - name: Servicio de este repo
+        run: |
+          repo=${GITHUB_REPOSITORY#*/}
+          if ! datos=$(aws ssm get-parameter --name "/infra/repos/$repo" \
+              --query Parameter.Value --output text); then
+            echo "::error::El repo $repo no esta registrado en infra"
+            exit 1
+          fi
+          echo "SERVICIO=$(jq -r .servicio <<< "$datos")" >> "$GITHUB_ENV"
+
+      - name: Reiniciar datos
+        env:
+          CONTENEDOR: ${{ inputs.contenedor }}
+        run: |
+          set -euo pipefail
+          tarea=$(aws ecs list-tasks --cluster "$CLUSTER" --service-name "$SERVICIO" \
+            --desired-status RUNNING --query 'taskArns[0]' --output text)
+          if [ "$tarea" = "None" ]; then
+            echo "::error::$SERVICIO no tiene una tarea corriendo"
+            exit 1
+          fi
+          salida=$(aws ecs execute-command --cluster "$CLUSTER" --task "$tarea" \
+            --container "$CONTENEDOR" --interactive \
+            --command "sh -c 'npm run db:reset && echo REINICIO_OK'" 2>&1) || true
+          echo "$salida"
+          if ! grep -q "REINICIO_OK" <<< "$salida"; then
+            echo "::error::No se pudo reiniciar la base de $SERVICIO"
+            exit 1
+          fi
+
+      - name: Redesplegar en ECS
+        run: |
+          aws ecs update-service --cluster "$CLUSTER" --service "$SERVICIO" \
+            --force-new-deployment > /dev/null

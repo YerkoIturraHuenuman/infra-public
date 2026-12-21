@@ -1,0 +1,46 @@
+name: Terraform AWS
+
+# push a main: aplica Terraform (servicios de ECS de la agenda).
+# workflow_dispatch: mismo flujo, a mano.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "aws/**"
+      - ".github/workflows/terraform-aws.yml"
+  workflow_dispatch:
+
+# El token OIDC solo lo acepta el rol devops, y solo para este repo en main.
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: terraform
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-2
+  DEVOPS_ROLE_ARN: arn:aws:iam::818651033760:role/devops
+
+jobs:
+  terraform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.DEVOPS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.16.4
+
+      - name: Plan y apply
+        run: |
+          set -euo pipefail
+          terraform -chdir=aws init -input=false
+          terraform -chdir=aws plan -input=false -out=tfplan
+          terraform -chdir=aws apply -input=false tfplan

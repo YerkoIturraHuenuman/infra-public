@@ -1,0 +1,18 @@
+# Copiar en el repo de la app como .github/workflows/reiniciar-datos.yml
+# Solo para repos con base de datos y un script "db:reset" en package.json.
+# El servicio sale del nombre del repo, registrado en infra.
+name: Reiniciar datos de la BD
+
+on:
+  # Boton "Run workflow" en la pestana Actions.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  reiniciar:
+    uses: YerkoIturraHuenuman/infra-public/.github/workflows/app-reset-db.yml@main
+    with:
+      contenedor: service # nombre del contenedor de la app en la tarea de ECS

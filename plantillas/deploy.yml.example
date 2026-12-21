@@ -1,0 +1,23 @@
+# Copiar en el repo de la app como .github/workflows/deploy.yml
+# La app y el servicio salen del nombre del repo, registrado en infra.
+# Compila, prueba y despliega con el workflow del repo infra-public.
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  # Boton "Run workflow": relanza el servicio despues de revisar una falla.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+jobs:
+  deploy:
+    uses: YerkoIturraHuenuman/infra-public/.github/workflows/app-deploy.yml@main
+    with:
+      pruebas: next # next, nest o ninguna
+    # Obligatorio: entrega los secretos del repo al contenedor.
+    secrets: inherit
