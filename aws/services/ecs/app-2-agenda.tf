@@ -5,15 +5,14 @@
 #   scheduling-service     (Nest)    4102  privado, con su base de datos
 #   notifications-service  (Nest)    4202  privado, con su base de datos
 #
-# Red "bridge". Puertos unicos entre apps: front 300N, bff 400N, nucleo 41NN,
-# notificaciones 42NN. Front y bff publican su puerto en la VM para Caddy.
-# Nucleo y notificaciones no publican puerto: el bff les habla por Service
-# Connect (namespace privado "agenda"), con los nombres scheduling-service y
-# notifications-service. El firewall solo abre 80/443.
+# Red "bridge". Solo front y bff publican puerto en la VM (para Caddy).
+# Nucleo, notificaciones y bases no publican nada: se hablan por la red privada
+# "agenda", a la que la base une a cada contenedor con la etiqueta red=agenda,
+# con estos nombres: core, notifications, bff, db-core y db-notifications.
 # Las imagenes deben ser arm64 (la VM es ARM).
 #
-# Las bases no tienen contrasena: no publican puerto y solo las usa el
-# contenedor de su misma tarea. No hay parametros que crear a mano.
+# Las bases no tienen contrasena: no publican puerto y solo se alcanzan desde
+# la red "agenda". No hay parametros que crear a mano.
 #
 # La VM, el cluster, el log group y Caddy (rutas publicas) son de la base, que
 # se administra en otro repo: aqui solo se leen.
@@ -21,6 +20,8 @@
 # Si un despliegue falla varias veces (3), ECS lo marca como fallido y deja de
 # intentar: hay que revisar y volver a desplegar.
 
+# Sin uso desde que se quito Service Connect: borrar en un cambio posterior,
+# cuando ya ningun servicio lo tenga registrado.
 resource "aws_service_discovery_http_namespace" "app_2_agenda" {
   name        = "agenda"
   description = "Red privada entre los servicios de app-2-agenda"
@@ -68,14 +69,39 @@ resource "aws_iam_role_policy" "app_2_agenda_tarea_exec" {
 }
 
 locals {
+  # Un prefijo de logs por servicio.
   app_2_agenda_logs = {
-    logDriver = "awslogs"
-    options = {
-      awslogs-group         = data.aws_cloudwatch_log_group.apps.name
-      awslogs-region        = var.region
-      awslogs-stream-prefix = "app-2-agenda"
+    for s in ["front", "bff", "service", "notifications"] : s => {
+      logDriver = "awslogs"
+      options = {
+        awslogs-group         = data.aws_cloudwatch_log_group.apps.name
+        awslogs-region        = var.region
+        awslogs-stream-prefix = "app-2-agenda-${s}"
+      }
     }
   }
+  # Espera a la base (la red privada se conecta despues de arrancar), migra y
+  # arranca. DB_HOST llega en ENTORNO, por eso la espera se hace en node.
+  app_2_agenda_esperar_bd = <<-JS
+    const net = require("net");
+    const url = process.env.DATABASE_URL ? new URL(process.env.DATABASE_URL) : null;
+    const host = url ? url.hostname : process.env.DB_HOST;
+    const port = Number((url ? url.port : process.env.DB_PORT) || 5432);
+    const fin = Date.now() + 90000;
+    (function probar() {
+      const s = net.connect(port, host);
+      s.setTimeout(2000, () => s.destroy(new Error("sin respuesta")));
+      s.on("connect", () => process.exit(0));
+      s.on("error", () => {
+        if (Date.now() > fin) { console.error("La base no responde: " + host + ":" + port); process.exit(1); }
+        setTimeout(probar, 1000);
+      });
+    })();
+  JS
+  app_2_agenda_arrancar_con_bd = [
+    "sh", "-c",
+    "node -e \"$ESPERAR_BD\" && node_modules/.bin/prisma migrate deploy && exec node dist/src/main.js",
+  ]
   app_2_agenda_ssm = "arn:aws:ssm:${var.region}:${data.aws_caller_identity.current.account_id}:parameter/apps/app-2-agenda"
   app_2_agenda_cargar_entorno = [
     { name = "NODE_OPTIONS", value = "--import=data:text/javascript,Object.assign(process.env,JSON.parse(process.env.ENTORNO||'{}'))" },
@@ -106,7 +132,7 @@ resource "aws_ecs_task_definition" "app-2-agenda-front" {
         { name = "ENTORNO", valueFrom = "${local.app_2_agenda_ssm}/scheduling-front/ENTORNO" },
       ]
       portMappings     = [{ containerPort = 3002, hostPort = 3002 }]
-      logConfiguration = local.app_2_agenda_logs
+      logConfiguration = local.app_2_agenda_logs["front"]
     },
   ])
 }
@@ -154,8 +180,9 @@ resource "aws_ecs_task_definition" "app-2-agenda-bff" {
       secrets = [
         { name = "ENTORNO", valueFrom = "${local.app_2_agenda_ssm}/scheduling-bff/ENTORNO" },
       ]
+      dockerLabels     = { red = "agenda", alias = "bff" }
       portMappings     = [{ containerPort = 4002, hostPort = 4002 }]
-      logConfiguration = local.app_2_agenda_logs
+      logConfiguration = local.app_2_agenda_logs["bff"]
     },
   ])
 }
@@ -166,9 +193,9 @@ resource "aws_ecs_service" "app-2-agenda-bff" {
   task_definition = aws_ecs_task_definition.app-2-agenda-bff.arn
   desired_count   = 1
 
+  # Apagado explicito: quitar el bloque no lo desactiva en AWS.
   service_connect_configuration {
-    enabled   = true
-    namespace = aws_service_discovery_http_namespace.app_2_agenda.arn
+    enabled = false
   }
 
   deployment_minimum_healthy_percent = 0
@@ -204,25 +231,26 @@ resource "aws_ecs_task_definition" "app-2-agenda-service" {
       name              = "service"
       image             = "ghcr.io/yerkoiturrahuenuman/scheduling-service:latest" # repo scheduling-service
       memoryReservation = 256
-      links             = ["db"]
+      dockerLabels      = { red = "agenda", alias = "core" }
+      command           = local.app_2_agenda_arrancar_con_bd
       # Secretos y variables de GitHub del repo scheduling-service.
-      environment = local.app_2_agenda_cargar_entorno
+      environment = concat(local.app_2_agenda_cargar_entorno, [{ name = "ESPERAR_BD", value = local.app_2_agenda_esperar_bd }])
       secrets = [
         { name = "ENTORNO", valueFrom = "${local.app_2_agenda_ssm}/scheduling-service/ENTORNO" },
       ]
-      portMappings     = [{ name = "http", containerPort = 4102, appProtocol = "http" }]
-      logConfiguration = local.app_2_agenda_logs
+      logConfiguration = local.app_2_agenda_logs["service"]
     },
     {
       name              = "db"
       image             = "postgres:16"
-      memoryReservation = 256
-      # Sin contrasena: la base no publica puerto y solo la usa su servicio.
+      memoryReservation = 128
+      dockerLabels      = { red = "agenda", alias = "db-core" }
+      # Sin contrasena: la base no publica puerto y solo se ve en la red "agenda".
       environment = [
         { name = "POSTGRES_HOST_AUTH_METHOD", value = "trust" },
       ]
       mountPoints      = [{ sourceVolume = "datos", containerPath = "/var/lib/postgresql/data" }]
-      logConfiguration = local.app_2_agenda_logs
+      logConfiguration = local.app_2_agenda_logs["service"]
     },
   ])
 
@@ -241,18 +269,9 @@ resource "aws_ecs_service" "app-2-agenda-service" {
 
   enable_execute_command = true
 
+  # Apagado explicito: quitar el bloque no lo desactiva en AWS.
   service_connect_configuration {
-    enabled   = true
-    namespace = aws_service_discovery_http_namespace.app_2_agenda.arn
-
-    service {
-      port_name = "http"
-
-      client_alias {
-        port     = 4102
-        dns_name = "scheduling-service"
-      }
-    }
+    enabled = false
   }
 
   deployment_minimum_healthy_percent = 0
@@ -288,25 +307,26 @@ resource "aws_ecs_task_definition" "app-2-agenda-notifications" {
       name              = "notifications"
       image             = "ghcr.io/yerkoiturrahuenuman/notifications-service:latest" # repo notifications-service
       memoryReservation = 192
-      links             = ["db"]
+      dockerLabels      = { red = "agenda", alias = "notifications" }
+      command           = local.app_2_agenda_arrancar_con_bd
       # Secretos y variables de GitHub del repo notifications-service.
-      environment = local.app_2_agenda_cargar_entorno
+      environment = concat(local.app_2_agenda_cargar_entorno, [{ name = "ESPERAR_BD", value = local.app_2_agenda_esperar_bd }])
       secrets = [
         { name = "ENTORNO", valueFrom = "${local.app_2_agenda_ssm}/notifications-service/ENTORNO" },
       ]
-      portMappings     = [{ name = "http", containerPort = 4202, appProtocol = "http" }]
-      logConfiguration = local.app_2_agenda_logs
+      logConfiguration = local.app_2_agenda_logs["notifications"]
     },
     {
       name              = "db"
       image             = "postgres:16"
-      memoryReservation = 256
-      # Sin contrasena: la base no publica puerto y solo la usa su servicio.
+      memoryReservation = 128
+      dockerLabels      = { red = "agenda", alias = "db-notifications" }
+      # Sin contrasena: la base no publica puerto y solo se ve en la red "agenda".
       environment = [
         { name = "POSTGRES_HOST_AUTH_METHOD", value = "trust" },
       ]
       mountPoints      = [{ sourceVolume = "datos", containerPath = "/var/lib/postgresql/data" }]
-      logConfiguration = local.app_2_agenda_logs
+      logConfiguration = local.app_2_agenda_logs["notifications"]
     },
   ])
 
@@ -325,19 +345,9 @@ resource "aws_ecs_service" "app-2-agenda-notifications" {
 
   enable_execute_command = true
 
+  # Apagado explicito: quitar el bloque no lo desactiva en AWS.
   service_connect_configuration {
-    enabled   = true
-    namespace = aws_service_discovery_http_namespace.app_2_agenda.arn
-
-    service {
-      port_name      = "http"
-      discovery_name = "notifications-service" # unico en el namespace
-
-      client_alias {
-        port     = 4202
-        dns_name = "notifications-service"
-      }
-    }
+    enabled = false
   }
 
   deployment_minimum_healthy_percent = 0
